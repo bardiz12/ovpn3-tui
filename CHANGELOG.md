@@ -1,3 +1,10 @@
+## [1.3.1](https://github.com/bardiz12/ovpn3-tui/compare/v1.3.0...v1.3.1) (2026-12-25)
+
+
+### Bug Fixes
+
+* enable stateful profile list scrolling, scrollbar, and mouse wheel support ([0df81e4](https://github.com/bardiz12/ovpn3-tui/commit/0df81e4342d1cc400647e0d7c9f54e9a69b95708))
+
 # [1.3.0](https://github.com/bardiz12/ovpn3-tui/compare/v1.2.0...v1.3.0) (2026-12-25)
 
 
