@@ -9,7 +9,10 @@ use anyhow::Result;
 use app::{App, ModalField};
 use config::{AppPaths, VpnBackend};
 use crossterm::{
-    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
+    event::{
+        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
+        MouseEventKind,
+    },
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
@@ -72,7 +75,7 @@ fn print_help(paths: &AppPaths) {
     println!("    Encryption Key:           {:?}", paths.key_path);
     println!();
     println!("KEYBINDINGS:");
-    println!("    ↑, k, Down, j     Navigate profile list");
+    println!("    ↑, k, Down, j     Navigate profile list (PgUp/PgDn, g/G, mouse wheel to scroll)");
     println!("    c, Enter          Connect to selected profile");
     println!("    d                 Disconnect active session");
     println!("    t                 Toggle backend between OpenVPN 3 [v3] and OpenVPN 2 [v2]");
@@ -139,7 +142,7 @@ async fn main() -> Result<()> {
     // 3. Setup terminal
     enable_raw_mode()?;
     let mut stdout = stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -152,7 +155,7 @@ async fn main() -> Result<()> {
 
     loop {
         // Render UI
-        terminal.draw(|f| ui::render_ui(f, &app))?;
+        terminal.draw(|f| ui::render_ui(f, &mut app))?;
 
         if app.should_quit {
             break;
@@ -274,12 +277,26 @@ async fn main() -> Result<()> {
             _ = tick_rate.tick() => {
                 app.clear_expired_status();
 
-                // Poll terminal events with zero wait since we are in async select
-                if event::poll(Duration::from_millis(0))? {
-                    if let Event::Key(key) = event::read()? {
-                        if key.kind == KeyEventKind::Press {
+                // Drain queued terminal events with zero wait since we are in async select
+                while event::poll(Duration::from_millis(0))? {
+                    match event::read()? {
+                        Event::Key(key)
+                            if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+                        {
                             handle_key_event(&mut app, key.code, key.modifiers, &conn, &tx).await;
                         }
+                        Event::Mouse(mouse)
+                            if app.modal.is_none()
+                                && app.auth_modal.is_none()
+                                && app.sudo_modal.is_none() =>
+                        {
+                            match mouse.kind {
+                                MouseEventKind::ScrollDown => app.page_down_profiles(3),
+                                MouseEventKind::ScrollUp => app.page_up_profiles(3),
+                                _ => {}
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -329,7 +346,11 @@ async fn main() -> Result<()> {
 
     // 5. Restore terminal
     disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    execute!(
+        terminal.backend_mut(),
+        LeaveAlternateScreen,
+        DisableMouseCapture
+    )?;
     terminal.show_cursor()?;
 
     Ok(())
@@ -558,6 +579,24 @@ async fn handle_key_event(
         }
         KeyCode::Down | KeyCode::Char('j') => {
             app.next_profile();
+        }
+        KeyCode::PageDown => {
+            app.page_down_profiles(10);
+        }
+        KeyCode::Char('d') if modifiers.contains(KeyModifiers::CONTROL) => {
+            app.page_down_profiles(10);
+        }
+        KeyCode::PageUp => {
+            app.page_up_profiles(10);
+        }
+        KeyCode::Char('u') if modifiers.contains(KeyModifiers::CONTROL) => {
+            app.page_up_profiles(10);
+        }
+        KeyCode::Home | KeyCode::Char('g') => {
+            app.first_profile();
+        }
+        KeyCode::End | KeyCode::Char('G') => {
+            app.last_profile();
         }
         KeyCode::Char('t') => {
             if let Err(e) = app.toggle_selected_backend(conn) {

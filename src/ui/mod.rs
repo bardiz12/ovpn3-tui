@@ -9,7 +9,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 
-pub fn render_ui(frame: &mut Frame, app: &App) {
+pub fn render_ui(frame: &mut Frame, app: &mut App) {
     let size = frame.area();
 
     // Main layout: Header, Content, Status Banner, Footer

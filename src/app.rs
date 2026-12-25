@@ -8,6 +8,7 @@ use crate::openvpn::cli::{AuthRequest, SessionInfo};
 use crate::openvpn::stats::ThroughputMonitor;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
+use ratatui::widgets::ListState;
 use rusqlite::Connection;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -79,6 +80,7 @@ pub struct App {
     pub key: SymmetricKey,
     pub profiles: Vec<ProfileItem>,
     pub selected_index: usize,
+    pub profile_list_state: ListState,
     pub active_sessions: Vec<SessionInfo>,
     pub pending_auths: Vec<AuthRequest>,
     pub dismissed_auth_req_ids: HashSet<String>,
@@ -100,6 +102,7 @@ impl App {
             key,
             profiles: Vec::new(),
             selected_index: 0,
+            profile_list_state: ListState::default(),
             active_sessions: Vec::new(),
             pending_auths: Vec::new(),
             dismissed_auth_req_ids: HashSet::new(),
@@ -148,9 +151,7 @@ impl App {
         }
 
         self.profiles = items;
-        if self.selected_index >= self.profiles.len() && !self.profiles.is_empty() {
-            self.selected_index = self.profiles.len() - 1;
-        }
+        self.sync_profile_selection();
 
         Ok(())
     }
@@ -266,9 +267,22 @@ impl App {
         self.profiles.get(self.selected_index)
     }
 
+    pub fn sync_profile_selection(&mut self) {
+        if self.profiles.is_empty() {
+            self.selected_index = 0;
+            self.profile_list_state.select(None);
+        } else {
+            if self.selected_index >= self.profiles.len() {
+                self.selected_index = self.profiles.len() - 1;
+            }
+            self.profile_list_state.select(Some(self.selected_index));
+        }
+    }
+
     pub fn next_profile(&mut self) {
         if !self.profiles.is_empty() {
             self.selected_index = (self.selected_index + 1) % self.profiles.len();
+            self.sync_profile_selection();
         }
     }
 
@@ -279,6 +293,36 @@ impl App {
             } else {
                 self.selected_index -= 1;
             }
+            self.sync_profile_selection();
+        }
+    }
+
+    pub fn page_down_profiles(&mut self, step: usize) {
+        if !self.profiles.is_empty() {
+            let max_idx = self.profiles.len() - 1;
+            self.selected_index = self.selected_index.saturating_add(step).min(max_idx);
+            self.sync_profile_selection();
+        }
+    }
+
+    pub fn page_up_profiles(&mut self, step: usize) {
+        if !self.profiles.is_empty() {
+            self.selected_index = self.selected_index.saturating_sub(step);
+            self.sync_profile_selection();
+        }
+    }
+
+    pub fn first_profile(&mut self) {
+        if !self.profiles.is_empty() {
+            self.selected_index = 0;
+            self.sync_profile_selection();
+        }
+    }
+
+    pub fn last_profile(&mut self) {
+        if !self.profiles.is_empty() {
+            self.selected_index = self.profiles.len() - 1;
+            self.sync_profile_selection();
         }
     }
 
@@ -440,9 +484,21 @@ mod tests {
         assert_eq!(app.selected_index, 0);
         app.next_profile();
         assert_eq!(app.selected_index, 1);
+        assert_eq!(app.profile_list_state.selected(), Some(1));
         app.next_profile();
         assert_eq!(app.selected_index, 0);
+        assert_eq!(app.profile_list_state.selected(), Some(0));
         app.prev_profile();
+        assert_eq!(app.selected_index, 1);
+        assert_eq!(app.profile_list_state.selected(), Some(1));
+
+        app.first_profile();
+        assert_eq!(app.selected_index, 0);
+        app.last_profile();
+        assert_eq!(app.selected_index, 1);
+        app.page_up_profiles(10);
+        assert_eq!(app.selected_index, 0);
+        app.page_down_profiles(10);
         assert_eq!(app.selected_index, 1);
     }
 

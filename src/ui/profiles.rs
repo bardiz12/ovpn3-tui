@@ -1,11 +1,14 @@
 use crate::app::App;
 use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui::layout::{Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, List, ListItem};
+use ratatui::widgets::{
+    Block, BorderType, Borders, List, ListItem, Scrollbar, ScrollbarOrientation, ScrollbarState,
+};
 
-pub fn render_profiles(frame: &mut Frame, app: &App, area: Rect) {
+pub fn render_profiles(frame: &mut Frame, app: &mut App, area: Rect) {
+    app.sync_profile_selection();
     let mut items = Vec::new();
 
     if app.profiles.is_empty() {
@@ -95,7 +98,15 @@ pub fn render_profiles(frame: &mut Frame, app: &App, area: Rect) {
         }
     }
 
-    let title = format!(" Config Profiles ({}) ", app.profiles.len());
+    let title = if app.profiles.is_empty() {
+        " Config Profiles (0) ".to_string()
+    } else {
+        format!(
+            " Config Profiles ({}/{}) ",
+            app.selected_index + 1,
+            app.profiles.len()
+        )
+    };
 
     let list_widget = List::new(items).block(
         Block::default()
@@ -110,5 +121,68 @@ pub fn render_profiles(frame: &mut Frame, app: &App, area: Rect) {
             )),
     );
 
-    frame.render_widget(list_widget, area);
+    frame.render_stateful_widget(list_widget, area, &mut app.profile_list_state);
+
+    let inner_height = area.height.saturating_sub(2) as usize;
+    if app.profiles.len() > inner_height && inner_height > 0 {
+        let mut scrollbar_state =
+            ScrollbarState::new(app.profiles.len()).position(app.selected_index);
+        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .begin_symbol(Some("↑"))
+            .end_symbol(Some("↓"))
+            .track_symbol(Some("│"))
+            .thumb_symbol("█")
+            .style(Style::default().fg(Color::DarkGray))
+            .thumb_style(Style::default().fg(Color::Cyan));
+        frame.render_stateful_widget(
+            scrollbar,
+            area.inner(Margin {
+                vertical: 1,
+                horizontal: 0,
+            }),
+            &mut scrollbar_state,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::ProfileItem;
+    use crate::config::{AppPaths, VpnBackend};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use std::path::PathBuf;
+
+    #[test]
+    fn test_profile_list_scrolls_when_selection_exceeds_viewport() {
+        let mut app = App::new(AppPaths::from_base(PathBuf::from("/tmp")), [0u8; 32]);
+        for i in 0..40 {
+            app.profiles.push(ProfileItem {
+                path: PathBuf::from(format!("/tmp/configs/vpn-{:02}.ovpn", i)),
+                name: format!("vpn-{:02}.ovpn", i),
+                backend: VpnBackend::OpenVpn3,
+                has_credential: false,
+            });
+        }
+        app.sync_profile_selection();
+
+        let backend = TestBackend::new(60, 12); // 10 inner rows
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        // Initial render at index 0 -> offset 0
+        terminal
+            .draw(|f| render_profiles(f, &mut app, f.area()))
+            .unwrap();
+        assert_eq!(app.profile_list_state.offset(), 0);
+
+        // Scroll down to index 25 -> offset must advance so index 25 is visible
+        app.page_down_profiles(25);
+        terminal
+            .draw(|f| render_profiles(f, &mut app, f.area()))
+            .unwrap();
+        let offset = app.profile_list_state.offset();
+        assert!(offset >= 16, "expected offset >= 16, got {}", offset);
+        assert!(offset <= 25, "expected offset <= 25, got {}", offset);
+    }
 }
