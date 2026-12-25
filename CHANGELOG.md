@@ -1,3 +1,10 @@
+# [1.3.0](https://github.com/bardiz12/ovpn3-tui/compare/v1.2.0...v1.3.0) (2026-12-25)
+
+
+### Features
+
+* add OpenVPN 2 backend, local/remote VPN IP display, and fix 2FA modal flow ([f04f82f](https://github.com/bardiz12/ovpn3-tui/commit/f04f82f0a0582f8c4a5c8a3fa6690ec5843aed44))
+
 # [1.2.0](https://github.com/bardiz12/ovpn3-tui/compare/v1.1.0...v1.2.0) (2026-09-21)
 
 
