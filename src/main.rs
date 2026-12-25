@@ -7,20 +7,22 @@ pub mod ui;
 
 use anyhow::Result;
 use app::{App, ModalField};
-use config::AppPaths;
+use config::{AppPaths, VpnBackend};
 use crossterm::{
     event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
 use openvpn::cli::{
-    AuthRequest, SessionInfo, check_openvpn3_binary, check_pending_auth, disconnect_session,
+    AuthRequest, SessionInfo, check_installed_binaries, check_pending_auth, disconnect_session,
     list_sessions, provide_auth_response, query_session_stats, start_session,
 };
+use openvpn::legacy::{disconnect_legacy_session, list_legacy_sessions, start_legacy_session};
 use openvpn::stats::ThroughputMonitor;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use std::io::{IsTerminal, stdout};
+use std::path::Path;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -31,10 +33,23 @@ enum AsyncMessage {
     ConnectFinished(Result<String, String>),
     DisconnectFinished(Result<String, String>),
     AuthResponseFinished(Result<String, String>),
+    SudoValidationFinished(Result<(), String>),
+}
+
+async fn fetch_all_sessions(run_dir: &Path) -> Vec<SessionInfo> {
+    let mut all = Vec::new();
+    if let Ok(sessions) = list_sessions().await {
+        all.extend(sessions);
+    }
+    if let Ok(legacy_sessions) = list_legacy_sessions(run_dir).await {
+        all.extend(legacy_sessions);
+    }
+    openvpn::cli::enrich_sessions_network_info(&mut all).await;
+    all
 }
 
 fn print_help(paths: &AppPaths) {
-    println!("ovpn3-tui — OpenVPN 3 Terminal User Interface");
+    println!("ovpn3-tui — OpenVPN 3 & Standard OpenVPN Terminal User Interface");
     println!();
     println!("USAGE:");
     println!("    ovpn3-tui [OPTIONS]");
@@ -44,14 +59,23 @@ fn print_help(paths: &AppPaths) {
     println!("    -v, --version    Print version information");
     println!();
     println!("DIRECTORIES & FILES:");
-    println!("    Configs Directory: {:?}", paths.configs_dir);
-    println!("    Database:          {:?}", paths.db_path);
-    println!("    Encryption Key:    {:?}", paths.key_path);
+    println!("    Configs Directory:        {:?}", paths.configs_dir);
+    println!(
+        "    OpenVPN (v2) Subfolder:   {:?}",
+        paths.openvpn_configs_dir
+    );
+    println!(
+        "    OpenVPN 3 (v3) Subfolder: {:?}",
+        paths.openvpn3_configs_dir
+    );
+    println!("    Database:                 {:?}", paths.db_path);
+    println!("    Encryption Key:           {:?}", paths.key_path);
     println!();
     println!("KEYBINDINGS:");
     println!("    ↑, k, Down, j     Navigate profile list");
     println!("    c, Enter          Connect to selected profile");
     println!("    d                 Disconnect active session");
+    println!("    t                 Toggle backend between OpenVPN 3 [v3] and OpenVPN 2 [v2]");
     println!("    a                 Open 2FA / Authenticator code challenge prompt");
     println!("    e                 Edit/Save encrypted credentials & optional OTP");
     println!("    x                 Delete saved credentials for selected profile");
@@ -74,8 +98,8 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    // Check if openvpn3 binary is installed and executable
-    if let Err(err) = check_openvpn3_binary() {
+    // Check if openvpn3 or openvpn binary is installed and executable
+    if let Err(err) = check_installed_binaries() {
         eprintln!("Error: {err}");
         std::process::exit(1);
     }
@@ -94,18 +118,20 @@ async fn main() -> Result<()> {
     let mut app = App::new(paths, key);
     let _ = app.refresh_profiles(&conn);
 
-    // Initial check for active sessions and pending auth
-    if let Ok(sessions) = list_sessions().await {
-        app.update_sessions(sessions);
-        if let Some(session) = app.current_active_session() {
-            // Read directly from kernel interface statistics first (no process spawn)
-            if let Some((rx, tx)) = ThroughputMonitor::read_interface_bytes(&session.device) {
-                app.update_stats_from_bytes(rx, tx);
-            } else if let Some((rx, tx)) = query_session_stats(&session.path).await {
+    // Initial check for active sessions (both OpenVPN 3 and OpenVPN 2)
+    let sessions = fetch_all_sessions(&app.paths.run_dir).await;
+    app.update_sessions(sessions);
+    if let Some(session) = app.current_active_session() {
+        // Read directly from kernel interface statistics first (no process spawn)
+        if let Some((rx, tx)) = ThroughputMonitor::read_interface_bytes(&session.device) {
+            app.update_stats_from_bytes(rx, tx);
+        } else if !session.path.starts_with("legacy:") {
+            if let Some((rx, tx)) = query_session_stats(&session.path).await {
                 app.update_stats_from_bytes(rx, tx);
             }
         }
     }
+
     if let Ok(auths) = check_pending_auth().await {
         app.update_pending_auths(auths);
     }
@@ -156,9 +182,8 @@ async fn main() -> Result<()> {
                             }
                         }
                         // Refresh session list & auth requests immediately after connect attempt
-                        if let Ok(sessions) = list_sessions().await {
-                            app.update_sessions(sessions);
-                        }
+                        let sessions = fetch_all_sessions(&app.paths.run_dir).await;
+                        app.update_sessions(sessions);
                         if let Ok(auths) = check_pending_auth().await {
                             app.update_pending_auths(auths);
                         }
@@ -173,9 +198,8 @@ async fn main() -> Result<()> {
                                 app.set_status(err, true);
                             }
                         }
-                        if let Ok(sessions) = list_sessions().await {
-                            app.update_sessions(sessions);
-                        }
+                        let sessions = fetch_all_sessions(&app.paths.run_dir).await;
+                        app.update_sessions(sessions);
                         if let Ok(auths) = check_pending_auth().await {
                             app.update_pending_auths(auths);
                         }
@@ -199,8 +223,48 @@ async fn main() -> Result<()> {
                         if let Ok(auths) = check_pending_auth().await {
                             app.update_pending_auths(auths);
                         }
-                        if let Ok(sessions) = list_sessions().await {
-                            app.update_sessions(sessions);
+                        let sessions = fetch_all_sessions(&app.paths.run_dir).await;
+                        app.update_sessions(sessions);
+                    }
+                    AsyncMessage::SudoValidationFinished(res) => {
+                        match res {
+                            Ok(()) => {
+                                if let Some(sudo) = app.sudo_modal.take() {
+                                    let pwd = sudo.password_input.clone();
+                                    app.cached_sudo_password = Some(pwd);
+                                    app.set_status("Sudo authenticated successfully", false);
+
+                                    match sudo.action {
+                                        app::SudoAction::Connect {
+                                            config_path,
+                                            username,
+                                            password,
+                                            otp_code,
+                                        } => {
+                                            trigger_connect(
+                                                &mut app,
+                                                VpnBackend::OpenVpn2,
+                                                config_path,
+                                                username,
+                                                password,
+                                                otp_code,
+                                                &tx,
+                                            );
+                                        }
+                                        app::SudoAction::Disconnect { session_path } => {
+                                            trigger_disconnect(&mut app, session_path, &tx);
+                                        }
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                if let Some(ref mut sudo) = app.sudo_modal {
+                                    sudo.is_submitting = false;
+                                    sudo.error_message = Some(err.clone());
+                                    sudo.password_input.clear();
+                                }
+                                app.set_status(format!("Sudo error: {}", err), true);
+                            }
                         }
                     }
                 }
@@ -226,8 +290,8 @@ async fn main() -> Result<()> {
                 if let Some(session) = app.current_active_session() {
                     if let Some((rx, tx)) = ThroughputMonitor::read_interface_bytes(&session.device) {
                         app.update_stats_from_bytes(rx, tx);
-                    } else {
-                        // Fallback to openvpn3 CLI in background only if device file is not yet available
+                    } else if !session.path.starts_with("legacy:") {
+                        // Fallback to openvpn3 CLI in background only for openvpn3 sessions
                         let session_path = session.path.clone();
                         let tx_stats = tx.clone();
 
@@ -241,24 +305,23 @@ async fn main() -> Result<()> {
                     app.throughput.tick_idle();
                 }
 
-                // Poll openvpn3 sessions & pending auth requests in background if not actively connecting
-                if !app.is_connecting {
-                    let tx_sessions = tx.clone();
+                // Always poll sessions & pending auth requests in background (including while
+                // connecting, since `openvpn3 session-start` blocks while awaiting 2FA challenges).
+                let tx_sessions = tx.clone();
+                let run_dir = app.paths.run_dir.clone();
+                tokio::spawn(async move {
+                    let sessions = fetch_all_sessions(&run_dir).await;
+                    let _ = tx_sessions.send(AsyncMessage::SessionsUpdated(sessions));
+                });
+
+                // Only poll auth if we aren't currently waiting for a submission response
+                if app.submitting_auth_req_id.is_none() {
+                    let tx_auth = tx.clone();
                     tokio::spawn(async move {
-                        if let Ok(sessions) = list_sessions().await {
-                            let _ = tx_sessions.send(AsyncMessage::SessionsUpdated(sessions));
+                        if let Ok(auths) = check_pending_auth().await {
+                            let _ = tx_auth.send(AsyncMessage::AuthPendingUpdated(auths));
                         }
                     });
-
-                    // Only poll auth if we aren't currently waiting for a submission response
-                    if app.submitting_auth_req_id.is_none() {
-                        let tx_auth = tx.clone();
-                        tokio::spawn(async move {
-                            if let Ok(auths) = check_pending_auth().await {
-                                let _ = tx_auth.send(AsyncMessage::AuthPendingUpdated(auths));
-                            }
-                        });
-                    }
                 }
             }
         }
@@ -279,12 +342,60 @@ async fn handle_key_event(
     conn: &rusqlite::Connection,
     tx: &mpsc::UnboundedSender<AsyncMessage>,
 ) {
-    // 1. If 2FA challenge modal is active, route keys to 2FA modal
+    // 1. If Sudo password modal is active, route keys to sudo modal
+    if let Some(ref mut sudo_modal) = app.sudo_modal {
+        match code {
+            KeyCode::Esc => {
+                app.sudo_modal = None;
+            }
+            KeyCode::F(2) => {
+                sudo_modal.show_password = !sudo_modal.show_password;
+            }
+            KeyCode::Char(c) if !sudo_modal.is_submitting => {
+                sudo_modal.password_input.push(c);
+            }
+            KeyCode::Backspace if !sudo_modal.is_submitting => {
+                sudo_modal.password_input.pop();
+            }
+            KeyCode::Enter => {
+                if sudo_modal.is_submitting {
+                    return;
+                }
+                let pwd = sudo_modal.password_input.clone();
+                if pwd.is_empty() {
+                    sudo_modal.error_message = Some("Please enter your sudo password".into());
+                    return;
+                }
+
+                sudo_modal.is_submitting = true;
+                sudo_modal.error_message = None;
+                app.set_status("Verifying sudo password...", false);
+
+                let tx_clone = tx.clone();
+                tokio::spawn(async move {
+                    let res = openvpn::legacy::validate_sudo_password(&pwd).await;
+                    match res {
+                        Ok(()) => {
+                            let _ = tx_clone.send(AsyncMessage::SudoValidationFinished(Ok(())));
+                        }
+                        Err(e) => {
+                            let _ = tx_clone
+                                .send(AsyncMessage::SudoValidationFinished(Err(e.to_string())));
+                        }
+                    }
+                });
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    // 2. If 2FA challenge modal is active, route keys to 2FA modal
     if let Some(ref mut auth_modal) = app.auth_modal {
         match code {
             KeyCode::Esc => {
-                app.auth_modal = None;
-                app.submitting_auth_req_id = None;
+                app.close_auth_challenge_modal();
+                app.set_status("2FA prompt dismissed (press [a] to reopen)", false);
             }
             KeyCode::Char('o') if auth_modal.auth_url.is_some() && !auth_modal.is_submitting => {
                 if let Some(ref url) = auth_modal.auth_url {
@@ -345,7 +456,7 @@ async fn handle_key_event(
         return;
     }
 
-    // 2. If credentials modal dialog is open, route keys to modal
+    // 3. If credentials modal dialog is open, route keys to modal
     if let Some(ref mut modal) = app.modal {
         match code {
             KeyCode::Esc => {
@@ -391,22 +502,36 @@ async fn handle_key_event(
                 let is_connect_flow = modal.is_connect_flow;
                 match app.save_modal_credentials(conn) {
                     Ok((username, effective_password, otp_to_pipe)) => {
-                        let selected_profile_path = app
-                            .selected_profile()
-                            .map(|p| p.path.to_string_lossy().to_string());
-
+                        let selected_profile = app.selected_profile().cloned();
                         app.modal = None;
 
                         if is_connect_flow {
-                            if let Some(path_str) = selected_profile_path {
-                                trigger_connect(
-                                    app,
-                                    path_str,
-                                    Some(username),
-                                    Some(effective_password),
-                                    otp_to_pipe,
-                                    tx,
-                                );
+                            if let Some(profile) = selected_profile {
+                                let path_str = profile.path.to_string_lossy().to_string();
+                                if profile.backend == VpnBackend::OpenVpn2
+                                    && app.cached_sudo_password.is_none()
+                                    && openvpn::legacy::check_sudo_needs_password().await
+                                {
+                                    app.open_sudo_modal(
+                                        profile.name.clone(),
+                                        app::SudoAction::Connect {
+                                            config_path: path_str,
+                                            username: Some(username),
+                                            password: Some(effective_password),
+                                            otp_code: otp_to_pipe,
+                                        },
+                                    );
+                                } else {
+                                    trigger_connect(
+                                        app,
+                                        profile.backend,
+                                        path_str,
+                                        Some(username),
+                                        Some(effective_password),
+                                        otp_to_pipe,
+                                        tx,
+                                    );
+                                }
                             }
                         }
                     }
@@ -420,7 +545,7 @@ async fn handle_key_event(
         return;
     }
 
-    // 3. Main screen keybindings
+    // 4. Main screen keybindings
     match code {
         KeyCode::Char('q') => {
             app.should_quit = true;
@@ -433,6 +558,11 @@ async fn handle_key_event(
         }
         KeyCode::Down | KeyCode::Char('j') => {
             app.next_profile();
+        }
+        KeyCode::Char('t') => {
+            if let Err(e) = app.toggle_selected_backend(conn) {
+                app.set_status(format!("Error toggling backend: {}", e), true);
+            }
         }
         KeyCode::Char('a') => {
             // Open 2FA Challenge prompt if any pending authentication exists
@@ -459,10 +589,10 @@ async fn handle_key_event(
                 app.set_status("Profiles & sessions refreshed", false);
             }
             let tx_clone = tx.clone();
+            let run_dir = app.paths.run_dir.clone();
             tokio::spawn(async move {
-                if let Ok(sessions) = list_sessions().await {
-                    let _ = tx_clone.send(AsyncMessage::SessionsUpdated(sessions));
-                }
+                let sessions = fetch_all_sessions(&run_dir).await;
+                let _ = tx_clone.send(AsyncMessage::SessionsUpdated(sessions));
                 if let Ok(auths) = check_pending_auth().await {
                     let _ = tx_clone.send(AsyncMessage::AuthPendingUpdated(auths));
                 }
@@ -495,18 +625,37 @@ async fn handle_key_event(
                     return;
                 }
 
+                let path_str = profile.path.to_string_lossy().to_string();
+                let backend = profile.backend;
+                let profile_name = profile.name.clone();
+
                 // Check if profile has saved credentials in SQLite
                 match db::get_credential(conn, &profile.name, &app.key) {
                     Ok(Some(cred)) => {
-                        let path_str = profile.path.to_string_lossy().to_string();
-                        trigger_connect(
-                            app,
-                            path_str,
-                            Some(cred.username),
-                            Some(cred.password),
-                            None,
-                            tx,
-                        );
+                        if backend == VpnBackend::OpenVpn2
+                            && app.cached_sudo_password.is_none()
+                            && openvpn::legacy::check_sudo_needs_password().await
+                        {
+                            app.open_sudo_modal(
+                                profile_name,
+                                app::SudoAction::Connect {
+                                    config_path: path_str,
+                                    username: Some(cred.username),
+                                    password: Some(cred.password),
+                                    otp_code: None,
+                                },
+                            );
+                        } else {
+                            trigger_connect(
+                                app,
+                                backend,
+                                path_str,
+                                Some(cred.username),
+                                Some(cred.password),
+                                None,
+                                tx,
+                            );
+                        }
                     }
                     Ok(None) => {
                         // Prompt user via modal before connecting
@@ -523,24 +672,16 @@ async fn handle_key_event(
         KeyCode::Char('d') => {
             if let Some(session) = app.current_active_session() {
                 let session_path = session.path.clone();
-                let tx_clone = tx.clone();
-                app.set_status(
-                    format!("Disconnecting session {}...", session.config_name),
-                    false,
-                );
+                let config_name = session.config_name.clone();
 
-                tokio::spawn(async move {
-                    let res = disconnect_session(&session_path).await;
-                    match res {
-                        Ok(msg) => {
-                            let _ = tx_clone.send(AsyncMessage::DisconnectFinished(Ok(msg)));
-                        }
-                        Err(e) => {
-                            let _ =
-                                tx_clone.send(AsyncMessage::DisconnectFinished(Err(e.to_string())));
-                        }
-                    }
-                });
+                if session_path.starts_with("legacy:")
+                    && app.cached_sudo_password.is_none()
+                    && openvpn::legacy::check_sudo_needs_password().await
+                {
+                    app.open_sudo_modal(config_name, app::SudoAction::Disconnect { session_path });
+                } else {
+                    trigger_disconnect(app, session_path, tx);
+                }
             } else {
                 app.set_status("No active session to disconnect", false);
             }
@@ -549,8 +690,37 @@ async fn handle_key_event(
     }
 }
 
+fn trigger_disconnect(
+    app: &mut App,
+    session_path: String,
+    tx: &mpsc::UnboundedSender<AsyncMessage>,
+) {
+    let run_dir = app.paths.run_dir.clone();
+    let sudo_pwd = app.cached_sudo_password.clone();
+    let tx_clone = tx.clone();
+    app.set_status("Disconnecting session...", false);
+
+    tokio::spawn(async move {
+        let res = if session_path.starts_with("legacy:") {
+            disconnect_legacy_session(&session_path, sudo_pwd.as_deref(), &run_dir).await
+        } else {
+            disconnect_session(&session_path).await
+        };
+
+        match res {
+            Ok(msg) => {
+                let _ = tx_clone.send(AsyncMessage::DisconnectFinished(Ok(msg)));
+            }
+            Err(e) => {
+                let _ = tx_clone.send(AsyncMessage::DisconnectFinished(Err(e.to_string())));
+            }
+        }
+    });
+}
+
 fn trigger_connect(
     app: &mut App,
+    backend: VpnBackend,
     config_path: String,
     username: Option<String>,
     password: Option<String>,
@@ -558,17 +728,43 @@ fn trigger_connect(
     tx: &mpsc::UnboundedSender<AsyncMessage>,
 ) {
     app.is_connecting = true;
-    app.set_status(format!("Starting connection for {}...", config_path), false);
+    app.dismissed_auth_req_ids.clear();
+    app.set_status(
+        format!(
+            "Starting connection via {} for {}...",
+            backend.display_name(),
+            config_path
+        ),
+        false,
+    );
 
+    let run_dir = app.paths.run_dir.clone();
+    let sudo_pwd = app.cached_sudo_password.clone();
     let tx_clone = tx.clone();
+
     tokio::spawn(async move {
-        let res = start_session(
-            &config_path,
-            username.as_deref(),
-            password.as_deref(),
-            otp_code.as_deref(),
-        )
-        .await;
+        let res = match backend {
+            VpnBackend::OpenVpn3 => {
+                start_session(
+                    &config_path,
+                    username.as_deref(),
+                    password.as_deref(),
+                    otp_code.as_deref(),
+                )
+                .await
+            }
+            VpnBackend::OpenVpn2 => {
+                start_legacy_session(
+                    Path::new(&config_path),
+                    username.as_deref(),
+                    password.as_deref(),
+                    otp_code.as_deref(),
+                    sudo_pwd.as_deref(),
+                    &run_dir,
+                )
+                .await
+            }
+        };
 
         match res {
             Ok(msg) => {

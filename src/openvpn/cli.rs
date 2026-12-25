@@ -13,6 +13,7 @@ pub struct SessionInfo {
     pub device: String,
     pub status: String,
     pub connected_to: String,
+    pub vpn_ip: Option<String>,
 }
 
 impl SessionInfo {
@@ -67,6 +68,88 @@ impl SessionInfo {
         }
 
         false
+    }
+
+    /// Extract the remote host/IP from `connected_to` (e.g. `udp:16.78.87.242:1194` -> `16.78.87.242`).
+    pub fn extract_remote_ip(&self) -> Option<String> {
+        let raw = self.connected_to.trim();
+        if raw.is_empty() {
+            return None;
+        }
+
+        let rest = raw
+            .strip_prefix("udp:")
+            .or_else(|| raw.strip_prefix("tcp:"))
+            .or_else(|| raw.strip_prefix("udp4:"))
+            .or_else(|| raw.strip_prefix("tcp4:"))
+            .or_else(|| raw.strip_prefix("udp6:"))
+            .or_else(|| raw.strip_prefix("tcp6:"))
+            .unwrap_or(raw);
+
+        // Handle bracketed IPv6 like `[2001:db8::1]:1194`
+        if let Some(after_open) = rest.strip_prefix('[') {
+            if let Some((ip, _)) = after_open.split_once(']') {
+                return Some(ip.to_string());
+            }
+        }
+
+        // Handle `host:port` (only split if there's a single colon, avoiding raw IPv6)
+        if rest.matches(':').count() == 1 {
+            if let Some((host, _port)) = rest.split_once(':') {
+                if !host.is_empty() {
+                    return Some(host.to_string());
+                }
+            }
+        }
+
+        Some(rest.to_string())
+    }
+
+    /// Format remote IP + optional proto/port for display (e.g. `16.78.87.242 (udp:1194)`).
+    pub fn format_remote_display(&self) -> Option<String> {
+        let raw = self.connected_to.trim();
+        if raw.is_empty() {
+            return None;
+        }
+
+        let (proto, rest) = if let Some(r) = raw.strip_prefix("udp:") {
+            (Some("udp"), r)
+        } else if let Some(r) = raw.strip_prefix("tcp:") {
+            (Some("tcp"), r)
+        } else if let Some(r) = raw.strip_prefix("udp4:") {
+            (Some("udp"), r)
+        } else if let Some(r) = raw.strip_prefix("tcp4:") {
+            (Some("tcp"), r)
+        } else if let Some(r) = raw.strip_prefix("udp6:") {
+            (Some("udp"), r)
+        } else if let Some(r) = raw.strip_prefix("tcp6:") {
+            (Some("tcp"), r)
+        } else {
+            (None, raw)
+        };
+
+        let (host, port) = if let Some(after_open) = rest.strip_prefix('[') {
+            if let Some((ip, after_close)) = after_open.split_once(']') {
+                (ip, after_close.strip_prefix(':'))
+            } else {
+                (rest, None)
+            }
+        } else if rest.matches(':').count() == 1 {
+            if let Some((h, p)) = rest.split_once(':') {
+                (h, Some(p))
+            } else {
+                (rest, None)
+            }
+        } else {
+            (rest, None)
+        };
+
+        match (proto, port) {
+            (Some(pr), Some(pt)) if !pt.is_empty() => Some(format!("{} ({}:{})", host, pr, pt)),
+            (Some(pr), _) => Some(format!("{} ({})", host, pr)),
+            (None, Some(pt)) if !pt.is_empty() => Some(format!("{}:{}", host, pt)),
+            (None, _) => Some(host.to_string()),
+        }
     }
 }
 
@@ -179,7 +262,7 @@ pub fn parse_session_auth(output: &str) -> Vec<AuthRequest> {
                 let key = key.trim().to_lowercase();
                 let val = val.trim().to_string();
                 match key.as_str() {
-                    "session path" => req.session_path = val,
+                    "path" | "session path" => req.session_path = val,
                     "auth request" => req.auth_req_id = val,
                     "auth status" => req.auth_status = val,
                     "auth url" => req.auth_url = Some(val),
@@ -198,6 +281,419 @@ pub fn parse_session_auth(output: &str) -> Vec<AuthRequest> {
     requests
 }
 
+/// Parse IP address (preferring IPv4, falling back to non-link-local IPv6)
+/// from `ip -o addr show dev <device>` output.
+pub fn parse_ip_addr_output(output: &str) -> Option<String> {
+    let mut ipv6_fallback: Option<String> = None;
+
+    for line in output.lines() {
+        let mut tokens = line.split_whitespace();
+        while let Some(tok) = tokens.next() {
+            if tok == "inet" {
+                if let Some(addr) = tokens.next() {
+                    let ip = addr.split('/').next().unwrap_or(addr).trim();
+                    if !ip.is_empty() {
+                        return Some(ip.to_string());
+                    }
+                }
+            } else if tok == "inet6" && ipv6_fallback.is_none() {
+                if let Some(addr) = tokens.next() {
+                    let ip = addr.split('/').next().unwrap_or(addr).trim();
+                    if !ip.is_empty() && !ip.to_lowercase().starts_with("fe80:") {
+                        ipv6_fallback = Some(ip.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    ipv6_fallback
+}
+
+/// Query the assigned VPN IP address for a given network interface (e.g. `tun0`).
+pub async fn get_interface_ip(device: &str) -> Option<String> {
+    let dev = device.trim();
+    if dev.is_empty() || dev == "tun" {
+        return None;
+    }
+
+    let output = Command::new("ip")
+        .args(["-o", "addr", "show", "dev", dev])
+        .output()
+        .await
+        .ok()?;
+
+    if !output.status.success() {
+        return None;
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_ip_addr_output(&stdout)
+}
+
+/// Returns true if a Linux network interface name looks like a VPN tunnel interface
+/// (e.g. `tun0`, `tap0`, `ovpn0`, `ovpn-dco0`).
+pub fn is_vpn_interface_name(name: &str) -> bool {
+    let n = name.trim();
+    if n.is_empty() || n == "tun" || n == "tap" {
+        return false;
+    }
+    n.starts_with("tun") || n.starts_with("tap") || n.starts_with("ovpn")
+}
+
+/// List active VPN network interfaces from `/sys/class/net`.
+pub fn list_vpn_interfaces() -> Vec<String> {
+    let mut ifaces = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/sys/class/net") {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                if is_vpn_interface_name(name) {
+                    ifaces.push(name.to_string());
+                }
+            }
+        }
+    }
+    ifaces.sort();
+    ifaces
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OvpnRemote {
+    pub host: String,
+    pub port: Option<u16>,
+    pub proto: Option<String>,
+}
+
+fn normalize_proto(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_lowercase();
+    if lower.starts_with("udp") {
+        Some("udp".to_string())
+    } else if lower.starts_with("tcp") {
+        Some("tcp".to_string())
+    } else {
+        None
+    }
+}
+
+/// Parse `remote <host> [port] [proto]` directives from an OpenVPN config file.
+pub fn parse_ovpn_remotes(content: &str) -> Vec<OvpnRemote> {
+    let mut default_proto: Option<String> = None;
+    let mut default_port: Option<u16> = None;
+    let mut raw_remotes: Vec<(String, Option<u16>, Option<String>)> = Vec::new();
+
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        if parts.is_empty() {
+            continue;
+        }
+        match parts[0].to_lowercase().as_str() {
+            "proto" if parts.len() >= 2 => {
+                default_proto = normalize_proto(parts[1]);
+            }
+            "port" if parts.len() >= 2 => {
+                if let Ok(p) = parts[1].parse::<u16>() {
+                    default_port = Some(p);
+                }
+            }
+            "remote" if parts.len() >= 2 => {
+                let host = parts[1].to_string();
+                let port = parts.get(2).and_then(|s| s.parse::<u16>().ok());
+                let proto = parts.get(3).and_then(|s| normalize_proto(s));
+                raw_remotes.push((host, port, proto));
+            }
+            _ => {}
+        }
+    }
+
+    let mut remotes = Vec::new();
+    for (host, port, proto) in raw_remotes {
+        let entry = OvpnRemote {
+            host,
+            port: port.or(default_port),
+            proto: proto.or_else(|| default_proto.clone()),
+        };
+        if !remotes.contains(&entry) {
+            remotes.push(entry);
+        }
+    }
+    remotes
+}
+
+/// Extract `/32` bypass host route IPs added by OpenVPN via the physical default gateway
+/// from `ip route show` output (e.g. `16.78.87.242 via 192.168.1.1 dev wlan0`).
+pub fn parse_bypass_route_ips(route_output: &str) -> Vec<String> {
+    let mut default_gw: Option<String> = None;
+    let mut default_dev: Option<String> = None;
+
+    for line in route_output.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.first() == Some(&"default") {
+            let mut gw = None;
+            let mut dev = None;
+            let mut i = 1;
+            while i + 1 < parts.len() {
+                match parts[i] {
+                    "via" => {
+                        gw = Some(parts[i + 1].to_string());
+                        i += 2;
+                    }
+                    "dev" => {
+                        dev = Some(parts[i + 1].to_string());
+                        i += 2;
+                    }
+                    _ => i += 1,
+                }
+            }
+            if let (Some(g), Some(d)) = (gw, dev) {
+                if !is_vpn_interface_name(&d) {
+                    default_gw = Some(g);
+                    default_dev = Some(d);
+                    break;
+                }
+            }
+        }
+    }
+
+    let (Some(def_gw), Some(def_dev)) = (default_gw, default_dev) else {
+        return Vec::new();
+    };
+
+    let mut ips = Vec::new();
+    for line in route_output.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        let Some(dest) = parts.first() else {
+            continue;
+        };
+        if dest.contains('/') || dest.parse::<std::net::Ipv4Addr>().is_err() {
+            continue;
+        }
+
+        let mut gw = None;
+        let mut dev = None;
+        let mut i = 1;
+        while i + 1 < parts.len() {
+            match parts[i] {
+                "via" => {
+                    gw = Some(parts[i + 1]);
+                    i += 2;
+                }
+                "dev" => {
+                    dev = Some(parts[i + 1]);
+                    i += 2;
+                }
+                _ => i += 1,
+            }
+        }
+
+        if gw == Some(def_gw.as_str()) && dev == Some(def_dev.as_str()) {
+            let ip = (*dest).to_string();
+            if !ips.contains(&ip) {
+                ips.push(ip);
+            }
+        }
+    }
+
+    ips
+}
+
+/// Parse established sockets `(proto, remote_ip, remote_port)` from `ss -tunH state established`.
+pub fn parse_ss_established(ss_output: &str) -> Vec<(String, String, u16)> {
+    let mut results = Vec::new();
+
+    for line in ss_output.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 5 {
+            continue;
+        }
+        let Some(proto) = normalize_proto(parts[0]) else {
+            continue;
+        };
+
+        // `ss -tunH state established` has 5 columns: proto recv-q send-q local peer
+        // `ss -tunH` (without state filter) has 6 columns: proto state recv-q send-q local peer
+        let peer_col = if parts[1].eq_ignore_ascii_case("ESTAB") {
+            parts.get(5)
+        } else {
+            parts.get(4)
+        };
+
+        let Some(peer) = peer_col else {
+            continue;
+        };
+
+        if let Some((ip_part, port_str)) = peer.rsplit_once(':') {
+            if let Ok(port) = port_str.parse::<u16>() {
+                let ip = ip_part
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .split('%')
+                    .next()
+                    .unwrap_or(ip_part)
+                    .to_string();
+                if !ip.is_empty() {
+                    results.push((proto, ip, port));
+                }
+            }
+        }
+    }
+
+    results
+}
+
+fn format_endpoint(proto: Option<&str>, host: &str, port: Option<u16>) -> String {
+    let host_fmt = if host.contains(':') && !host.starts_with('[') {
+        format!("[{}]", host)
+    } else {
+        host.to_string()
+    };
+
+    match (proto, port) {
+        (Some(pr), Some(pt)) => format!("{}:{}:{}", pr, host_fmt, pt),
+        (Some(pr), None) => format!("{}:{}", pr, host_fmt),
+        (None, Some(pt)) => format!("{}:{}", host_fmt, pt),
+        (None, None) => host_fmt,
+    }
+}
+
+/// Resolve the active remote VPN server endpoint (e.g. `udp:16.78.87.242:1194`) when
+/// `openvpn3 sessions-list` omits `Connected to:`.
+pub async fn resolve_remote_endpoint(config_path: &str) -> Option<String> {
+    let remotes = if !config_path.is_empty() {
+        std::fs::read_to_string(config_path)
+            .ok()
+            .map(|c| parse_ovpn_remotes(&c))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let bypass_ips = match Command::new("ip").args(["route", "show"]).output().await {
+        Ok(out) if out.status.success() => {
+            parse_bypass_route_ips(&String::from_utf8_lossy(&out.stdout))
+        }
+        _ => Vec::new(),
+    };
+
+    let established = match Command::new("ss")
+        .args(["-tunH", "state", "established"])
+        .output()
+        .await
+    {
+        Ok(out) if out.status.success() => {
+            parse_ss_established(&String::from_utf8_lossy(&out.stdout))
+        }
+        _ => Vec::new(),
+    };
+
+    // 1. Exact match: established socket matching a remote IP + port from `.ovpn`
+    for r in &remotes {
+        if let Some((proto, ip, port)) = established.iter().find(|(p, ip, pt)| {
+            ip == &r.host
+                && r.port.is_none_or(|rp| rp == *pt)
+                && r.proto.as_deref().is_none_or(|rpr| rpr == p)
+        }) {
+            return Some(format_endpoint(Some(proto), ip, Some(*port)));
+        }
+    }
+
+    // 2. Established socket matching a `/32` bypass host route + port from `.ovpn`
+    //    (covers `.ovpn` configs that specify a DNS hostname instead of a literal IP)
+    if !bypass_ips.is_empty() && !remotes.is_empty() {
+        for bip in &bypass_ips {
+            if let Some((proto, ip, port)) = established.iter().find(|(p, ip, pt)| {
+                ip == bip
+                    && remotes.iter().any(|r| {
+                        r.port.is_none_or(|rp| rp == *pt)
+                            && r.proto.as_deref().is_none_or(|rpr| rpr == p)
+                    })
+            }) {
+                return Some(format_endpoint(Some(proto), ip, Some(*port)));
+            }
+        }
+    }
+
+    // 3. Remote IP from `.ovpn` present in `/32` bypass routes
+    for r in &remotes {
+        if bypass_ips.iter().any(|bip| bip == &r.host) {
+            return Some(format_endpoint(r.proto.as_deref(), &r.host, r.port));
+        }
+    }
+
+    // 4. Any `/32` bypass host route matched with an established socket or config port/proto
+    if let Some(bip) = bypass_ips.first() {
+        if let Some((proto, ip, port)) = established.iter().find(|(_, ip, _)| ip == bip) {
+            return Some(format_endpoint(Some(proto), ip, Some(*port)));
+        }
+        let first_remote = remotes.first();
+        return Some(format_endpoint(
+            first_remote.and_then(|r| r.proto.as_deref()),
+            bip,
+            first_remote.and_then(|r| r.port),
+        ));
+    }
+
+    // 5. Fallback to first remote entry declared in `.ovpn`
+    remotes
+        .first()
+        .map(|r| format_endpoint(r.proto.as_deref(), &r.host, r.port))
+}
+
+/// Populate missing `device` names (when `openvpn3 sessions-list` leaves `Device:` blank),
+/// resolve `vpn_ip`, and resolve `connected_to` remote endpoint for all sessions.
+pub async fn enrich_sessions_network_info(sessions: &mut [SessionInfo]) {
+    let mut claimed: std::collections::HashSet<String> = sessions
+        .iter()
+        .filter(|s| !s.device.is_empty() && s.device != "tun")
+        .map(|s| s.device.clone())
+        .collect();
+
+    let available_ifaces = list_vpn_interfaces();
+
+    for session in sessions.iter_mut() {
+        if session.device.is_empty() || session.device == "tun" {
+            if session.is_connected() {
+                // Prefer an unclaimed VPN interface that already has an IP address
+                let mut fallback_iface: Option<String> = None;
+                let mut matched: Option<(String, Option<String>)> = None;
+
+                for iface in &available_ifaces {
+                    if claimed.contains(iface) {
+                        continue;
+                    }
+                    if let Some(ip) = get_interface_ip(iface).await {
+                        matched = Some((iface.clone(), Some(ip)));
+                        break;
+                    }
+                    if fallback_iface.is_none() {
+                        fallback_iface = Some(iface.clone());
+                    }
+                }
+
+                if let Some((iface, ip)) = matched {
+                    claimed.insert(iface.clone());
+                    session.device = iface;
+                    session.vpn_ip = ip;
+                } else if let Some(iface) = fallback_iface {
+                    claimed.insert(iface.clone());
+                    session.device = iface;
+                }
+            }
+        } else if session.vpn_ip.is_none() {
+            session.vpn_ip = get_interface_ip(&session.device).await;
+        }
+
+        if session.connected_to.is_empty() && session.is_connected() {
+            if let Some(endpoint) = resolve_remote_endpoint(&session.config_name).await {
+                session.connected_to = endpoint;
+            }
+        }
+    }
+}
+
 /// Query active sessions using `openvpn3 sessions-list`
 pub async fn list_sessions() -> Result<Vec<SessionInfo>> {
     let output = Command::new("openvpn3")
@@ -207,7 +703,9 @@ pub async fn list_sessions() -> Result<Vec<SessionInfo>> {
         .context("Failed to execute `openvpn3 sessions-list`")?;
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    Ok(parse_sessions_list(&stdout))
+    let mut sessions = parse_sessions_list(&stdout);
+    enrich_sessions_network_info(&mut sessions).await;
+    Ok(sessions)
 }
 
 /// Query pending 2FA / interactive authentication requests using `openvpn3 session-auth`
@@ -524,6 +1022,27 @@ pub fn check_openvpn3_binary() -> Result<String> {
     check_binary_exists("openvpn3")
 }
 
+/// Check if the standard `openvpn` binary is installed and executable.
+pub fn check_openvpn2_binary() -> Result<String> {
+    check_binary_exists("openvpn")
+}
+
+/// Verify that at least one of `openvpn3` or `openvpn` binary is available.
+pub fn check_installed_binaries() -> Result<(bool, bool)> {
+    let v3_ok = check_openvpn3_binary().is_ok();
+    let v2_ok = check_openvpn2_binary().is_ok();
+
+    if !v3_ok && !v2_ok {
+        bail!(
+            "Neither 'openvpn3' nor 'openvpn' CLI binary was found in your PATH.\n\n\
+             ovpn3-tui requires either OpenVPN 3 Linux ('openvpn3') or standard OpenVPN ('openvpn') to operate.\n\
+             Please install OpenVPN and ensure it is available in your PATH."
+        );
+    }
+
+    Ok((v3_ok, v2_ok))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -672,6 +1191,156 @@ TUN_PACKETS_IN: 20
         assert!(res.is_err());
         let err_msg = res.unwrap_err().to_string();
         assert!(err_msg.contains("was not found in your PATH"));
+    }
+
+    #[test]
+    fn test_parse_session_auth_with_path_key() {
+        let sample = r#"
+-----------------------------------------------------------------------------
+        Path: /net/openvpn/v3/sessions/6320821fs478as4497s934fsc4c9ec82f104
+Auth Request: 3408492
+     Created: 2026-12-25 10:34:17
+ Config name: /home/dizba/.config/ovpn3-tui/configs/aws-dxtr-jkt.ovpn
+ Auth status: Dynamic challenge
+-----------------------------------------------------------------------------
+"#;
+        let requests = parse_session_auth(sample);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].session_path,
+            "/net/openvpn/v3/sessions/6320821fs478as4497s934fsc4c9ec82f104"
+        );
+        assert_eq!(requests[0].auth_req_id, "3408492");
+        assert_eq!(requests[0].auth_status, "Dynamic challenge");
+    }
+
+    #[test]
+    fn test_parse_ip_addr_output() {
+        let tun_ipv4 = "7: tun0    inet 10.8.0.6/24 scope global tun0\\       valid_lft forever preferred_lft forever\n";
+        assert_eq!(parse_ip_addr_output(tun_ipv4), Some("10.8.0.6".to_string()));
+
+        let tun_peer = "7: tun0    inet 10.8.0.6 peer 10.8.0.5/32 scope global tun0\\       valid_lft forever preferred_lft forever\n";
+        assert_eq!(parse_ip_addr_output(tun_peer), Some("10.8.0.6".to_string()));
+
+        let dual_stack = "4: wlan0    inet 192.168.1.33/24 brd 192.168.1.255 scope global wlan0\n4: wlan0    inet6 2400:9800::1/64 scope global\n";
+        assert_eq!(
+            parse_ip_addr_output(dual_stack),
+            Some("192.168.1.33".to_string())
+        );
+
+        let ipv6_only =
+            "4: tun0    inet6 fe80::1/64 scope link\n4: tun0    inet6 fd00::42/64 scope global\n";
+        assert_eq!(
+            parse_ip_addr_output(ipv6_only),
+            Some("fd00::42".to_string())
+        );
+
+        let link_local_only = "4: tun0    inet6 fe80::1/64 scope link\n";
+        assert_eq!(parse_ip_addr_output(link_local_only), None);
+        assert_eq!(parse_ip_addr_output(""), None);
+    }
+
+    #[test]
+    fn test_is_vpn_interface_name() {
+        assert!(is_vpn_interface_name("tun0"));
+        assert!(is_vpn_interface_name("tap1"));
+        assert!(is_vpn_interface_name("ovpn0"));
+        assert!(is_vpn_interface_name("ovpn-dco0"));
+        assert!(!is_vpn_interface_name(""));
+        assert!(!is_vpn_interface_name("tun"));
+        assert!(!is_vpn_interface_name("tap"));
+        assert!(!is_vpn_interface_name("wlan0"));
+        assert!(!is_vpn_interface_name("lo"));
+        assert!(!is_vpn_interface_name("enp1s0"));
+    }
+
+    #[test]
+    fn test_parse_ovpn_remotes() {
+        let cfg = r#"
+client
+dev tun
+proto udp
+remote 16.78.87.242 1194 udp
+remote 16.78.87.242 1194 udp
+remote 16.78.87.242 443 tcp
+# remote 1.2.3.4 9999 udp
+"#;
+        let remotes = parse_ovpn_remotes(cfg);
+        assert_eq!(remotes.len(), 2);
+        assert_eq!(
+            remotes[0],
+            OvpnRemote {
+                host: "16.78.87.242".into(),
+                port: Some(1194),
+                proto: Some("udp".into()),
+            }
+        );
+        assert_eq!(
+            remotes[1],
+            OvpnRemote {
+                host: "16.78.87.242".into(),
+                port: Some(443),
+                proto: Some("tcp".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn test_parse_bypass_route_ips() {
+        let routes = r#"
+default via 192.168.1.1 dev wlan0 proto dhcp src 192.168.1.33 metric 600
+10.24.0.0/16 via 172.27.232.1 dev tun0
+16.78.87.242 via 192.168.1.1 dev wlan0
+172.18.21.43 via 172.27.232.1 dev tun0
+192.168.1.0/24 dev wlan0 proto kernel scope link src 192.168.1.33 metric 600
+"#;
+        let ips = parse_bypass_route_ips(routes);
+        assert_eq!(ips, vec!["16.78.87.242"]);
+    }
+
+    #[test]
+    fn test_parse_ss_established() {
+        let ss_out = r#"
+udp 0      0   192.168.1.33:59286  16.78.87.242:1194
+tcp 0      0   192.168.1.33:40708  23.215.35.10:443
+udp ESTAB  0 0 192.168.1.33:50000  43.218.199.109:1194
+"#;
+        let parsed = parse_ss_established(ss_out);
+        assert_eq!(
+            parsed,
+            vec![
+                ("udp".to_string(), "16.78.87.242".to_string(), 1194),
+                ("tcp".to_string(), "23.215.35.10".to_string(), 443),
+                ("udp".to_string(), "43.218.199.109".to_string(), 1194),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_session_remote_ip_formatting() {
+        let s1 = SessionInfo {
+            connected_to: "udp:16.78.87.242:1194".into(),
+            ..Default::default()
+        };
+        assert_eq!(s1.extract_remote_ip(), Some("16.78.87.242".into()));
+        assert_eq!(
+            s1.format_remote_display(),
+            Some("16.78.87.242 (udp:1194)".into())
+        );
+
+        let s2 = SessionInfo {
+            connected_to: "203.0.113.10:1194".into(),
+            ..Default::default()
+        };
+        assert_eq!(s2.extract_remote_ip(), Some("203.0.113.10".into()));
+        assert_eq!(s2.format_remote_display(), Some("203.0.113.10:1194".into()));
+
+        let s3 = SessionInfo {
+            connected_to: "16.78.87.242".into(),
+            ..Default::default()
+        };
+        assert_eq!(s3.extract_remote_ip(), Some("16.78.87.242".into()));
+        assert_eq!(s3.format_remote_display(), Some("16.78.87.242".into()));
     }
 
     #[test]

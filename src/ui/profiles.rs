@@ -16,7 +16,11 @@ pub fn render_profiles(frame: &mut Frame, app: &App, area: Rect) {
                 .add_modifier(Modifier::ITALIC),
         )])));
         items.push(ListItem::new(Line::from(vec![Span::styled(
-            "  Drop your .ovpn or .conf files there and press [r] to refresh.",
+            "  Drop .ovpn/.conf files in configs/, configs/openvpn/, or configs/openvpn3/",
+            Style::default().fg(Color::DarkGray),
+        )])));
+        items.push(ListItem::new(Line::from(vec![Span::styled(
+            "  Press [r] to refresh.",
             Style::default().fg(Color::DarkGray),
         )])));
     } else {
@@ -32,6 +36,11 @@ pub fn render_profiles(frame: &mut Frame, app: &App, area: Rect) {
                 ("[◌ Connecting]", Color::LightYellow)
             } else {
                 ("[○ Idle]      ", Color::DarkGray)
+            };
+
+            let (backend_badge, backend_color) = match profile.backend {
+                crate::config::VpnBackend::OpenVpn3 => ("[v3] ", Color::Cyan),
+                crate::config::VpnBackend::OpenVpn2 => ("[v2] ", Color::LightMagenta),
             };
 
             let (cred_badge, cred_color) = if profile.has_credential {
@@ -65,7 +74,12 @@ pub fn render_profiles(frame: &mut Frame, app: &App, area: Rect) {
                         .fg(status_color)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(" ", Style::default()),
+                Span::styled(
+                    backend_badge,
+                    Style::default()
+                        .fg(backend_color)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::styled(cred_badge, Style::default().fg(cred_color)),
                 Span::styled(&profile.name, name_style),
             ]);

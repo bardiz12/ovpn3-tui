@@ -55,7 +55,9 @@ pub fn render_ui(frame: &mut Frame, app: &App) {
     }
 
     // Modal popups if active
-    if app.modal.is_some() {
+    if app.sudo_modal.is_some() {
+        modal::render_sudo_modal(frame, app);
+    } else if app.modal.is_some() {
         modal::render_credential_modal(frame, app);
     } else if app.auth_modal.is_some() {
         modal::render_auth_challenge_modal(frame, app);
@@ -63,17 +65,28 @@ pub fn render_ui(frame: &mut Frame, app: &App) {
 }
 
 fn render_header(frame: &mut Frame, app: &App, area: Rect) {
-    let has_active_session = app.current_active_session().is_some();
+    let active_session = app.current_active_session();
     let has_pending_auth = !app.pending_auths.is_empty();
 
     let (badge, badge_color) = if has_pending_auth {
-        ("⚠ 2FA AUTH REQUIRED (Press [a])", Color::LightMagenta)
-    } else if has_active_session {
-        ("● CONNECTED", Color::LightGreen)
+        (
+            "⚠ 2FA AUTH REQUIRED (Press [a])".to_string(),
+            Color::LightMagenta,
+        )
+    } else if let Some(s) = active_session {
+        match (&s.vpn_ip, s.extract_remote_ip()) {
+            (Some(local), Some(remote)) => (
+                format!("● CONNECTED ({} → {})", local, remote),
+                Color::LightGreen,
+            ),
+            (Some(local), None) => (format!("● CONNECTED ({})", local), Color::LightGreen),
+            (None, Some(remote)) => (format!("● CONNECTED (→ {})", remote), Color::LightGreen),
+            (None, None) => ("● CONNECTED".to_string(), Color::LightGreen),
+        }
     } else if app.is_connecting {
-        ("◌ CONNECTING...", Color::LightYellow)
+        ("◌ CONNECTING...".to_string(), Color::LightYellow)
     } else {
-        ("○ DISCONNECTED", Color::DarkGray)
+        ("○ DISCONNECTED".to_string(), Color::DarkGray)
     };
 
     let title_line = Line::from(vec![
@@ -140,8 +153,10 @@ fn render_footer(frame: &mut Frame, area: Rect) {
         Span::styled(" Connect  ", desc_style),
         Span::styled("[d]", key_style),
         Span::styled(" Disconnect  ", desc_style),
+        Span::styled("[t]", key_style),
+        Span::styled(" Toggle v3/v2  ", desc_style),
         Span::styled("[a]", key_style),
-        Span::styled(" 2FA Code  ", desc_style),
+        Span::styled(" 2FA  ", desc_style),
         Span::styled("[e]", key_style),
         Span::styled(" Edit Creds  ", desc_style),
         Span::styled("[x]", key_style),

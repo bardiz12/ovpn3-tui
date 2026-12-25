@@ -34,6 +34,15 @@ pub fn init_db(path: &Path) -> Result<Connection> {
     )
     .context("Failed to initialize credentials table")?;
 
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS profile_backends (
+            profile_name TEXT PRIMARY KEY,
+            backend TEXT NOT NULL
+        );",
+        [],
+    )
+    .context("Failed to initialize profile_backends table")?;
+
     Ok(conn)
 }
 
@@ -114,6 +123,35 @@ pub fn delete_credential(conn: &Connection, profile_name: &str) -> Result<bool> 
     Ok(rows_affected > 0)
 }
 
+pub fn set_profile_backend(
+    conn: &Connection,
+    profile_name: &str,
+    backend: crate::config::VpnBackend,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO profile_backends (profile_name, backend)
+         VALUES (?1, ?2)
+         ON CONFLICT(profile_name) DO UPDATE SET
+            backend = excluded.backend;",
+        params![profile_name, backend.as_str()],
+    )
+    .with_context(|| format!("Failed to set backend for profile: {}", profile_name))?;
+
+    Ok(())
+}
+
+pub fn get_profile_backend(
+    conn: &Connection,
+    profile_name: &str,
+) -> Result<Option<crate::config::VpnBackend>> {
+    let mut stmt = conn.prepare("SELECT backend FROM profile_backends WHERE profile_name = ?1;")?;
+    let val: Option<String> = stmt
+        .query_row(params![profile_name], |row| row.get(0))
+        .optional()?;
+
+    Ok(val.and_then(|s| crate::config::VpnBackend::from_str_opt(&s)))
+}
+
 pub fn list_saved_profiles(conn: &Connection) -> Result<Vec<String>> {
     let mut stmt =
         conn.prepare("SELECT profile_name FROM credentials ORDER BY profile_name ASC;")?;
@@ -141,6 +179,14 @@ mod tests {
                 encrypted_password BLOB NOT NULL,
                 nonce BLOB NOT NULL,
                 updated_at INTEGER NOT NULL
+            );",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "CREATE TABLE profile_backends (
+                profile_name TEXT PRIMARY KEY,
+                backend TEXT NOT NULL
             );",
             [],
         )
@@ -177,5 +223,25 @@ mod tests {
         let deleted = delete_credential(&conn, "office.ovpn").unwrap();
         assert!(deleted);
         assert!(!has_credential(&conn, "office.ovpn").unwrap());
+    }
+
+    #[test]
+    fn test_profile_backend_save_and_retrieve() {
+        let conn = setup_test_db();
+        use crate::config::VpnBackend;
+
+        assert_eq!(get_profile_backend(&conn, "test.ovpn").unwrap(), None);
+
+        set_profile_backend(&conn, "test.ovpn", VpnBackend::OpenVpn2).unwrap();
+        assert_eq!(
+            get_profile_backend(&conn, "test.ovpn").unwrap(),
+            Some(VpnBackend::OpenVpn2)
+        );
+
+        set_profile_backend(&conn, "test.ovpn", VpnBackend::OpenVpn3).unwrap();
+        assert_eq!(
+            get_profile_backend(&conn, "test.ovpn").unwrap(),
+            Some(VpnBackend::OpenVpn3)
+        );
     }
 }

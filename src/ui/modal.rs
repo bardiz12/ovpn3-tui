@@ -15,10 +15,14 @@ pub fn render_credential_modal(frame: &mut Frame, app: &App) {
     let area = adaptive_modal_rect(72, 19, frame.area());
     frame.render_widget(Clear, area);
 
+    let backend_label = modal.backend.display_name();
     let title = if modal.is_connect_flow {
-        format!(" Connect to: {} ", modal.profile_name)
+        format!(" Connect ({}) — {} ", backend_label, modal.profile_name)
     } else {
-        format!(" Edit Credentials: {} ", modal.profile_name)
+        format!(
+            " Edit Credentials ({}) — {} ",
+            backend_label, modal.profile_name
+        )
     };
 
     let block = Block::default()
@@ -400,6 +404,156 @@ pub fn render_auth_challenge_modal(frame: &mut Frame, app: &App) {
         ])]
     };
     frame.render_widget(Paragraph::new(action_line), chunks[3]);
+}
+
+pub fn render_sudo_modal(frame: &mut Frame, app: &App) {
+    let sudo = match &app.sudo_modal {
+        Some(s) => s,
+        None => return,
+    };
+
+    let area = adaptive_modal_rect(68, 14, frame.area());
+    frame.render_widget(Clear, area);
+
+    let border_color = if sudo.is_submitting {
+        Color::LightYellow
+    } else if sudo.error_message.is_some() {
+        Color::LightRed
+    } else {
+        Color::Yellow
+    };
+
+    let title = if sudo.is_submitting {
+        " Sudo Authentication [VERIFYING...] "
+    } else {
+        " Sudo Password Required (Root Access) "
+    };
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Double)
+        .border_style(Style::default().fg(border_color))
+        .title(Span::styled(
+            title,
+            Style::default()
+                .fg(border_color)
+                .add_modifier(Modifier::BOLD),
+        ));
+
+    let inner_area = block.inner(area);
+    frame.render_widget(block, area);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .margin(1)
+        .constraints([
+            Constraint::Length(2), // Context info (profile & reason)
+            Constraint::Length(1), // Error message if any
+            Constraint::Length(3), // Input box for password
+            Constraint::Min(1),    // Actions guide
+        ])
+        .split(inner_area);
+
+    let action_desc = match &sudo.action {
+        crate::app::SudoAction::Connect { .. } => "start OpenVPN tunnel",
+        crate::app::SudoAction::Disconnect { .. } => "stop OpenVPN process",
+    };
+
+    let info_line = vec![
+        Line::from(vec![
+            Span::styled("Action  : ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                format!(
+                    "Root privileges required to {} for '{}'",
+                    action_desc, sudo.profile_name
+                ),
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("Note    : ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                "Standard OpenVPN creates virtual tun devices and modifies routing tables.",
+                Style::default()
+                    .fg(Color::Gray)
+                    .add_modifier(Modifier::ITALIC),
+            ),
+        ]),
+    ];
+    frame.render_widget(Paragraph::new(info_line), chunks[0]);
+
+    if let Some(ref err) = sudo.error_message {
+        let err_line = Line::from(vec![
+            Span::styled(
+                "✖ ",
+                Style::default()
+                    .fg(Color::LightRed)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(err, Style::default().fg(Color::LightRed)),
+        ]);
+        frame.render_widget(Paragraph::new(err_line), chunks[1]);
+    } else {
+        frame.render_widget(Paragraph::new(""), chunks[1]);
+    }
+
+    // Input box
+    let input_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(if sudo.is_submitting {
+            Color::DarkGray
+        } else {
+            Color::Cyan
+        }))
+        .title(Span::styled(
+            " Sudo Password ",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ));
+
+    let display_pass = if sudo.show_password {
+        sudo.password_input.clone()
+    } else {
+        "*".repeat(sudo.password_input.len())
+    };
+
+    let cursor = if sudo.is_submitting { "" } else { "█" };
+    let input_text = format!("{}{}", display_pass, cursor);
+    frame.render_widget(Paragraph::new(input_text).block(input_block), chunks[2]);
+
+    let actions = vec![Line::from(vec![
+        Span::styled(
+            "[Enter]",
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" Submit   ", Style::default().fg(Color::White)),
+        Span::styled(
+            "[F2]",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            if sudo.show_password {
+                " Hide Password   "
+            } else {
+                " Show Password   "
+            },
+            Style::default().fg(Color::White),
+        ),
+        Span::styled(
+            "[Esc]",
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" Cancel", Style::default().fg(Color::White)),
+    ])];
+    frame.render_widget(Paragraph::new(actions), chunks[3]);
 }
 
 /// Computes centered, non-clipping modal rectangle bounded by available terminal area

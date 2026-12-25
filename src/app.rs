@@ -1,17 +1,22 @@
-use crate::config::{AppPaths, get_profile_name};
+use crate::config::{AppPaths, VpnBackend, get_profile_name};
 use crate::crypto::SymmetricKey;
-use crate::db::{delete_credential, get_credential, has_credential, save_credential};
+use crate::db::{
+    delete_credential, get_credential, get_profile_backend, has_credential, save_credential,
+    set_profile_backend,
+};
 use crate::openvpn::cli::{AuthRequest, SessionInfo};
 use crate::openvpn::stats::ThroughputMonitor;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use rusqlite::Connection;
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfileItem {
     pub path: PathBuf,
     pub name: String,
+    pub backend: VpnBackend,
     pub has_credential: bool,
 }
 
@@ -25,6 +30,7 @@ pub enum ModalField {
 #[derive(Debug, Clone)]
 pub struct ModalState {
     pub profile_name: String,
+    pub backend: VpnBackend,
     pub username: String,
     pub password: String,
     pub otp_code: String,
@@ -45,6 +51,29 @@ pub struct AuthChallengeModal {
     pub error_message: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub enum SudoAction {
+    Connect {
+        config_path: String,
+        username: Option<String>,
+        password: Option<String>,
+        otp_code: Option<String>,
+    },
+    Disconnect {
+        session_path: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct SudoModalState {
+    pub profile_name: String,
+    pub password_input: String,
+    pub show_password: bool,
+    pub is_submitting: bool,
+    pub error_message: Option<String>,
+    pub action: SudoAction,
+}
+
 pub struct App {
     pub paths: AppPaths,
     pub key: SymmetricKey,
@@ -52,12 +81,15 @@ pub struct App {
     pub selected_index: usize,
     pub active_sessions: Vec<SessionInfo>,
     pub pending_auths: Vec<AuthRequest>,
+    pub dismissed_auth_req_ids: HashSet<String>,
     pub submitting_auth_req_id: Option<String>,
     pub throughput: ThroughputMonitor,
     pub status_message: Option<(String, DateTime<Utc>, bool)>,
     pub is_connecting: bool,
     pub modal: Option<ModalState>,
     pub auth_modal: Option<AuthChallengeModal>,
+    pub sudo_modal: Option<SudoModalState>,
+    pub cached_sudo_password: Option<String>,
     pub should_quit: bool,
 }
 
@@ -70,26 +102,47 @@ impl App {
             selected_index: 0,
             active_sessions: Vec::new(),
             pending_auths: Vec::new(),
+            dismissed_auth_req_ids: HashSet::new(),
             submitting_auth_req_id: None,
             throughput: ThroughputMonitor::new(),
             status_message: None,
             is_connecting: false,
             modal: None,
             auth_modal: None,
+            sudo_modal: None,
+            cached_sudo_password: None,
             should_quit: false,
         }
     }
 
+    pub fn open_sudo_modal(&mut self, profile_name: String, action: SudoAction) {
+        self.sudo_modal = Some(SudoModalState {
+            profile_name,
+            password_input: String::new(),
+            show_password: false,
+            is_submitting: false,
+            error_message: None,
+            action,
+        });
+    }
+
+    pub fn close_sudo_modal(&mut self) {
+        self.sudo_modal = None;
+    }
+
     pub fn refresh_profiles(&mut self, conn: &Connection) -> Result<()> {
-        let files = self.paths.list_config_files()?;
+        let discovered = self.paths.list_discovered_configs()?;
         let mut items = Vec::new();
 
-        for path in files {
-            let name = get_profile_name(&path);
+        for config in discovered {
+            let name = get_profile_name(&config.path);
             let has_cred = has_credential(conn, &name).unwrap_or(false);
+            let backend = get_profile_backend(conn, &name)?.unwrap_or(config.default_backend);
+
             items.push(ProfileItem {
-                path,
+                path: config.path,
                 name,
+                backend,
                 has_credential: has_cred,
             });
         }
@@ -109,6 +162,10 @@ impl App {
     pub fn update_pending_auths(&mut self, auths: Vec<AuthRequest>) {
         self.pending_auths = auths;
 
+        // Prune dismissed IDs that are no longer pending
+        self.dismissed_auth_req_ids
+            .retain(|id| self.pending_auths.iter().any(|a| a.auth_req_id == *id));
+
         // If we are currently submitting an auth request, check whether it has resolved
         if let Some(submitting_id) = self.submitting_auth_req_id.clone() {
             let still_pending = self
@@ -127,18 +184,26 @@ impl App {
             }
         }
 
-        // Auto-open modal ONLY if user is not currently submitting, and no modal is active
+        // Auto-open modal ONLY if user is not currently submitting, no modal is active,
+        // and the auth request has not been explicitly dismissed by the user.
         if self.submitting_auth_req_id.is_none()
             && self.auth_modal.is_none()
             && self.modal.is_none()
+            && self.sudo_modal.is_none()
         {
-            if let Some(req) = self.pending_auths.first() {
-                self.open_auth_challenge_modal(req.clone());
+            if let Some(req) = self
+                .pending_auths
+                .iter()
+                .find(|r| !self.dismissed_auth_req_ids.contains(&r.auth_req_id))
+                .cloned()
+            {
+                self.open_auth_challenge_modal(req);
             }
         }
     }
 
     pub fn open_auth_challenge_modal(&mut self, req: AuthRequest) {
+        self.dismissed_auth_req_ids.remove(&req.auth_req_id);
         self.auth_modal = Some(AuthChallengeModal {
             auth_req_id: req.auth_req_id,
             session_path: req.session_path,
@@ -151,7 +216,9 @@ impl App {
     }
 
     pub fn close_auth_challenge_modal(&mut self) {
-        self.auth_modal = None;
+        if let Some(modal) = self.auth_modal.take() {
+            self.dismissed_auth_req_ids.insert(modal.auth_req_id);
+        }
         self.submitting_auth_req_id = None;
     }
 
@@ -227,6 +294,7 @@ impl App {
 
             self.modal = Some(ModalState {
                 profile_name: profile.name.clone(),
+                backend: profile.backend,
                 username,
                 password,
                 otp_code: String::new(),
@@ -236,6 +304,45 @@ impl App {
                 is_connect_flow,
             });
         }
+    }
+
+    pub fn toggle_selected_backend(&mut self, conn: &Connection) -> Result<()> {
+        let (name, new_backend) = if let Some(profile) = self.profiles.get_mut(self.selected_index)
+        {
+            let is_active = self
+                .active_sessions
+                .iter()
+                .any(|s| s.matches_profile(&profile.name, &profile.path) && s.is_connected());
+
+            if is_active {
+                self.set_status(
+                    "Cannot switch backend while session is active. Disconnect first.",
+                    true,
+                );
+                return Ok(());
+            }
+
+            let new_backend = match profile.backend {
+                VpnBackend::OpenVpn3 => VpnBackend::OpenVpn2,
+                VpnBackend::OpenVpn2 => VpnBackend::OpenVpn3,
+            };
+            profile.backend = new_backend;
+            set_profile_backend(conn, &profile.name, new_backend)?;
+            (profile.name.clone(), new_backend)
+        } else {
+            return Ok(());
+        };
+
+        self.set_status(
+            format!(
+                "Profile '{}' backend set to {}",
+                name,
+                new_backend.display_name()
+            ),
+            false,
+        );
+
+        Ok(())
     }
 
     pub fn close_modal(&mut self) {
@@ -313,22 +420,19 @@ mod tests {
 
     #[test]
     fn test_app_navigation() {
-        let dummy_paths = AppPaths {
-            base_dir: PathBuf::from("/tmp"),
-            configs_dir: PathBuf::from("/tmp/configs"),
-            db_path: PathBuf::from("/tmp/test.db"),
-            key_path: PathBuf::from("/tmp/.key"),
-        };
+        let dummy_paths = AppPaths::from_base(PathBuf::from("/tmp"));
         let mut app = App::new(dummy_paths, [0u8; 32]);
         app.profiles = vec![
             ProfileItem {
                 path: PathBuf::from("/tmp/configs/vpn1.ovpn"),
                 name: "vpn1.ovpn".into(),
+                backend: VpnBackend::OpenVpn3,
                 has_credential: false,
             },
             ProfileItem {
                 path: PathBuf::from("/tmp/configs/vpn2.ovpn"),
                 name: "vpn2.ovpn".into(),
+                backend: VpnBackend::OpenVpn2,
                 has_credential: true,
             },
         ];
@@ -344,16 +448,12 @@ mod tests {
 
     #[test]
     fn test_is_profile_active() {
-        let dummy_paths = AppPaths {
-            base_dir: PathBuf::from("/tmp"),
-            configs_dir: PathBuf::from("/tmp/configs"),
-            db_path: PathBuf::from("/tmp/test.db"),
-            key_path: PathBuf::from("/tmp/.key"),
-        };
+        let dummy_paths = AppPaths::from_base(PathBuf::from("/tmp"));
         let mut app = App::new(dummy_paths, [0u8; 32]);
         let p = ProfileItem {
             path: PathBuf::from("/home/dizba/.config/ovpn3-tui/configs/aws-sam.ovpn"),
             name: "aws-sam.ovpn".into(),
+            backend: VpnBackend::OpenVpn3,
             has_credential: true,
         };
 
@@ -372,12 +472,7 @@ mod tests {
 
     #[test]
     fn test_auth_submission_state_does_not_reopen_modal() {
-        let dummy_paths = AppPaths {
-            base_dir: PathBuf::from("/tmp"),
-            configs_dir: PathBuf::from("/tmp/configs"),
-            db_path: PathBuf::from("/tmp/test.db"),
-            key_path: PathBuf::from("/tmp/.key"),
-        };
+        let dummy_paths = AppPaths::from_base(PathBuf::from("/tmp"));
         let mut app = App::new(dummy_paths, [0u8; 32]);
 
         let req = AuthRequest {
@@ -408,5 +503,110 @@ mod tests {
         app.update_pending_auths(vec![]);
         assert!(app.auth_modal.is_none());
         assert!(app.submitting_auth_req_id.is_none());
+    }
+
+    #[test]
+    fn test_dismissed_auth_modal_does_not_reopen_in_loop() {
+        let dummy_paths = AppPaths::from_base(PathBuf::from("/tmp"));
+        let mut app = App::new(dummy_paths, [0u8; 32]);
+
+        let req1 = AuthRequest {
+            session_path: "/session/1".into(),
+            auth_req_id: "req-101".into(),
+            auth_status: "Dynamic challenge".into(),
+            auth_url: None,
+        };
+
+        // First poll opens the modal automatically
+        app.update_pending_auths(vec![req1.clone()]);
+        assert!(app.auth_modal.is_some());
+
+        // User presses Esc -> dismisses modal
+        app.close_auth_challenge_modal();
+        assert!(app.auth_modal.is_none());
+        assert!(app.dismissed_auth_req_ids.contains("req-101"));
+
+        // Subsequent polls with the same auth_req_id must NOT reopen the modal
+        app.update_pending_auths(vec![req1.clone()]);
+        assert!(app.auth_modal.is_none());
+        assert_eq!(app.pending_auths.len(), 1);
+
+        // User manually reopens via [a]
+        app.open_auth_challenge_modal(req1.clone());
+        assert!(app.auth_modal.is_some());
+        assert!(!app.dismissed_auth_req_ids.contains("req-101"));
+
+        // Dismiss again, then a brand-new auth request arrives -> new one auto-opens
+        app.close_auth_challenge_modal();
+        let req2 = AuthRequest {
+            session_path: "/session/2".into(),
+            auth_req_id: "req-202".into(),
+            auth_status: "Dynamic challenge".into(),
+            auth_url: None,
+        };
+        app.update_pending_auths(vec![req1.clone(), req2.clone()]);
+        assert_eq!(app.auth_modal.as_ref().unwrap().auth_req_id, "req-202");
+
+        // When pending queue empties, dismissed IDs are pruned
+        app.close_auth_challenge_modal();
+        app.update_pending_auths(vec![]);
+        assert!(app.dismissed_auth_req_ids.is_empty());
+    }
+
+    #[test]
+    fn test_toggle_selected_backend() {
+        let dummy_paths = AppPaths::from_base(PathBuf::from("/tmp"));
+        let mut app = App::new(dummy_paths, [0u8; 32]);
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute(
+            "CREATE TABLE profile_backends (profile_name TEXT PRIMARY KEY, backend TEXT NOT NULL);",
+            [],
+        )
+        .unwrap();
+
+        app.profiles = vec![ProfileItem {
+            path: PathBuf::from("/tmp/configs/vpn1.ovpn"),
+            name: "vpn1.ovpn".into(),
+            backend: VpnBackend::OpenVpn3,
+            has_credential: false,
+        }];
+
+        assert_eq!(
+            app.selected_profile().unwrap().backend,
+            VpnBackend::OpenVpn3
+        );
+        app.toggle_selected_backend(&conn).unwrap();
+        assert_eq!(
+            app.selected_profile().unwrap().backend,
+            VpnBackend::OpenVpn2
+        );
+        app.toggle_selected_backend(&conn).unwrap();
+        assert_eq!(
+            app.selected_profile().unwrap().backend,
+            VpnBackend::OpenVpn3
+        );
+    }
+
+    #[test]
+    fn test_sudo_modal_open_and_close() {
+        let dummy_paths = AppPaths::from_base(PathBuf::from("/tmp"));
+        let mut app = App::new(dummy_paths, [0u8; 32]);
+
+        assert!(app.sudo_modal.is_none());
+
+        app.open_sudo_modal(
+            "test.ovpn".into(),
+            SudoAction::Disconnect {
+                session_path: "legacy:test".into(),
+            },
+        );
+
+        assert!(app.sudo_modal.is_some());
+        let modal = app.sudo_modal.as_ref().unwrap();
+        assert_eq!(modal.profile_name, "test.ovpn");
+        assert!(!modal.is_submitting);
+
+        app.close_sudo_modal();
+        assert!(app.sudo_modal.is_none());
     }
 }

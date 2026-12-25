@@ -10,7 +10,7 @@ pub fn render_monitor(frame: &mut Frame, app: &App, area: Rect) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(10), // Session details
+            Constraint::Length(12), // Session details
             Constraint::Min(8),     // Network Throughput Sparklines
         ])
         .split(area);
@@ -23,6 +23,13 @@ fn render_session_details(frame: &mut Frame, app: &App, area: Rect) {
     let session = app.session_for_selected_profile();
 
     let lines = if let Some(s) = session {
+        let is_legacy = s.path.starts_with("legacy:");
+        let (backend_str, backend_color) = if is_legacy {
+            ("OpenVPN 2 (Standard)", Color::LightMagenta)
+        } else {
+            ("OpenVPN 3 (D-Bus)", Color::LightCyan)
+        };
+
         let mut l = vec![
             Line::from(vec![
                 Span::styled("Status     : ", Style::default().fg(Color::DarkGray)),
@@ -38,6 +45,15 @@ fn render_session_details(frame: &mut Frame, app: &App, area: Rect) {
                 ),
             ]),
             Line::from(vec![
+                Span::styled("Backend    : ", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    backend_str,
+                    Style::default()
+                        .fg(backend_color)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]),
+            Line::from(vec![
                 Span::styled("Profile    : ", Style::default().fg(Color::DarkGray)),
                 Span::styled(
                     &s.config_name,
@@ -48,10 +64,37 @@ fn render_session_details(frame: &mut Frame, app: &App, area: Rect) {
             ]),
         ];
 
-        if !s.connected_to.is_empty() {
+        if let Some(ref ip) = s.vpn_ip {
             l.push(Line::from(vec![
-                Span::styled("Endpoint   : ", Style::default().fg(Color::DarkGray)),
-                Span::styled(&s.connected_to, Style::default().fg(Color::LightCyan)),
+                Span::styled("Local IP   : ", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    ip,
+                    Style::default()
+                        .fg(Color::LightGreen)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
+        } else if s.is_connected() {
+            l.push(Line::from(vec![
+                Span::styled("Local IP   : ", Style::default().fg(Color::DarkGray)),
+                Span::styled("-", Style::default().fg(Color::DarkGray)),
+            ]));
+        }
+
+        if let Some(remote_display) = s.format_remote_display() {
+            l.push(Line::from(vec![
+                Span::styled("Remote IP  : ", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    remote_display,
+                    Style::default()
+                        .fg(Color::LightCyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
+        } else if s.is_connected() {
+            l.push(Line::from(vec![
+                Span::styled("Remote IP  : ", Style::default().fg(Color::DarkGray)),
+                Span::styled("-", Style::default().fg(Color::DarkGray)),
             ]));
         }
 
